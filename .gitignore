@@ -1,0 +1,25 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local secrets & runtime data (NEVER commit)
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.enc
+backups/
+restore-state.json
+
+# Third-party local agent skills (keep out of public repo)
+.agent/
+.agents/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
