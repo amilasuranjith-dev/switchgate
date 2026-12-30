@@ -38,6 +38,7 @@ use url::Url;
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
 const STYLES_CSS: &str = include_str!("../../ui/styles.css");
 const APP_JS: &str = include_str!("../../ui/app.js");
+const FAVICON_PNG: &[u8] = include_bytes!("../../assets/logo.png");
 
 pub struct AdminState {
     pub proxy: Arc<ProxyState>,
@@ -184,6 +185,10 @@ pub async fn serve_app_js() -> impl IntoResponse {
         )],
         APP_JS,
     )
+}
+
+pub async fn serve_favicon() -> impl IntoResponse {
+    ([(http::header::CONTENT_TYPE, "image/png")], FAVICON_PNG)
 }
 
 #[derive(Serialize)]

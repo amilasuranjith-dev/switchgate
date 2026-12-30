@@ -10,8 +10,8 @@ use std::sync::Arc;
 use switchgate::admin::api::{
     AdminState, api_activate_key, api_delete_key, api_events, api_exchange, api_issue_code,
     api_reload, api_reset_key, api_set_mode, api_state, api_toggle_autostart, api_toggle_claude,
-    api_toggle_opencode, api_upsert_key, security_middleware, serve_app_js, serve_index,
-    serve_styles,
+    api_toggle_opencode, api_upsert_key, security_middleware, serve_app_js, serve_favicon,
+    serve_index, serve_styles,
 };
 use switchgate::clients::autostart::{install_autostart, uninstall_autostart};
 use switchgate::clients::claude::{
@@ -201,6 +201,7 @@ async fn run_serve(
         .route("/", get(serve_index))
         .route("/styles.css", get(serve_styles))
         .route("/app.js", get(serve_app_js))
+        .route("/favicon.png", get(serve_favicon))
         .route("/api/auth/code", post(api_issue_code))
         .route("/api/auth/exchange", post(api_exchange))
         .route("/api/state", get(api_state))
