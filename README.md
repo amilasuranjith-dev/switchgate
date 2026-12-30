@@ -40,16 +40,28 @@ Copy `.env.example` to your OS config directory (outside any Git repository):
 
 Fill in your stable key IDs, `BASE_URL`, and `API_KEY` values. Nothing is hardcoded in the binary or UI.
 
-### 3. Run the daemon and open the dashboard
+### 3. Run (One-Click or Auto-Start)
+
+Double-click `switchgate.exe` (or run it with no arguments):
+- If the daemon is not running, it starts the local proxy on `127.0.0.1:8787` and opens the authenticated dashboard automatically.
+- If the daemon is already running, it opens the dashboard right away.
+
+To start SwitchGate silently in the background every time Windows boots (with no console window):
+
+```bash
+switchgate install-autostart
+```
+
+You can also use the CLI commands directly when needed:
 
 ```bash
 # Check .env permissions and config paths
 switchgate doctor
 
-# Start the local proxy daemon on 127.0.0.1:8787
+# Start the local proxy daemon only
 switchgate serve
 
-# In another terminal, open the authenticated shadcn dashboard
+# Open the authenticated shadcn dashboard
 switchgate ui
 ```
 

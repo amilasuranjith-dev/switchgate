@@ -39,8 +39,9 @@ struct Cli {
     #[arg(long, global = true)]
     env_file: Option<PathBuf>,
 
+    /// Optional subcommand; omitting starts the daemon (if needed) and opens the dashboard
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -72,6 +73,10 @@ enum Commands {
     Doctor,
     /// Print the local proxy token path (for manual UI unlock)
     Token,
+    /// Register SwitchGate to start silently at Windows logon (no console window)
+    InstallAutostart,
+    /// Remove SwitchGate from Windows logon startup
+    UninstallAutostart,
 }
 
 fn main() {
@@ -82,7 +87,21 @@ fn main() {
     let env_path = cli.env_file.unwrap_or_else(default_env_path);
 
     match cli.command {
-        Commands::Serve => {
+        None => {
+            // Double-click / zero-arg launch:
+            // If daemon is already running, just open the dashboard; otherwise start daemon + open dashboard.
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(8)
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime");
+            if let Err(e) = rt.block_on(run_default_launch(env_path, data_dir)) {
+                eprintln!("switchgate launch error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::Serve) => {
             // Bounded 2-worker Tokio runtime with capped blocking threads for minimal RAM footprint
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -90,12 +109,12 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("failed to build tokio runtime");
-            if let Err(e) = rt.block_on(run_serve(env_path, data_dir)) {
+            if let Err(e) = rt.block_on(run_serve(env_path, data_dir, false)) {
                 eprintln!("switchgate serve error: {e}");
                 std::process::exit(1);
             }
         }
-        Commands::Ui => {
+        Some(Commands::Ui) => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -105,31 +124,58 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::Enable { client } => {
+        Some(Commands::Enable { client }) => {
             if let Err(e) = run_enable(env_path, data_dir, client) {
                 eprintln!("switchgate enable error: {e}");
                 std::process::exit(1);
             }
         }
-        Commands::Revert { client } => {
+        Some(Commands::Revert { client }) => {
             if let Err(e) = run_revert(data_dir, client) {
                 eprintln!("switchgate revert error: {e}");
                 std::process::exit(1);
             }
         }
-        Commands::Status => run_status(env_path, data_dir),
-        Commands::Doctor => run_doctor(env_path, data_dir),
-        Commands::Token => match load_or_create_local_token(&data_dir) {
+        Some(Commands::Status) => run_status(env_path, data_dir),
+        Some(Commands::Doctor) => run_doctor(env_path, data_dir),
+        Some(Commands::Token) => match load_or_create_local_token(&data_dir) {
             Ok(tok) => println!("{}", tok.expose_secret()),
             Err(e) => {
                 eprintln!("failed to load local token: {e}");
                 std::process::exit(1);
             }
         },
+        Some(Commands::InstallAutostart) => {
+            if let Err(e) = run_install_autostart(&data_dir) {
+                eprintln!("switchgate install-autostart error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::UninstallAutostart) => {
+            if let Err(e) = run_uninstall_autostart(&data_dir) {
+                eprintln!("switchgate uninstall-autostart error: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 }
 
-async fn run_serve(env_path: PathBuf, data_dir: PathBuf) -> Result<(), String> {
+async fn run_default_launch(env_path: PathBuf, data_dir: PathBuf) -> Result<(), String> {
+    let port = load_config_from_path(&env_path, &data_dir, false)
+        .map(|c| c.port)
+        .unwrap_or(8787);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    if tokio::net::TcpStream::connect(addr).await.is_ok() {
+        return run_ui(env_path, data_dir).await;
+    }
+    run_serve(env_path, data_dir, true).await
+}
+
+async fn run_serve(
+    env_path: PathBuf,
+    data_dir: PathBuf,
+    open_ui_on_start: bool,
+) -> Result<(), String> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -147,6 +193,7 @@ async fn run_serve(env_path: PathBuf, data_dir: PathBuf) -> Result<(), String> {
         ProxyState::new(config_store, router, ledger, local_token).map_err(|e| e.to_string())?,
     );
     let admin_state = Arc::new(AdminState::new(proxy_state.clone()));
+    let admin_state_for_ui = admin_state.clone();
 
     let ui_and_admin = Router::new()
         .route("/", get(serve_index))
@@ -185,6 +232,15 @@ async fn run_serve(env_path: PathBuf, data_dir: PathBuf) -> Result<(), String> {
         "SwitchGate listening on http://{addr} (env: {})",
         env_path.display()
     );
+
+    if open_ui_on_start {
+        let code = admin_state_for_ui.issue_one_time_code();
+        let url = format!("http://127.0.0.1:{port}/?code={code}");
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            open_browser(&url);
+        });
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -233,23 +289,89 @@ async fn run_ui(env_path: PathBuf, data_dir: PathBuf) -> Result<(), String> {
         "Opening dashboard: http://127.0.0.1:{}/ (single-use code expires in 30s)",
         cfg.port
     );
+    open_browser(&url);
+    Ok(())
+}
 
+fn open_browser(url: &str) {
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
+            .args(["/C", "start", "", url])
             .spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(&url).spawn();
+        let _ = std::process::Command::new("open").arg(url).spawn();
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
+}
 
-    Ok(())
+fn run_install_autostart(data_dir: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        let vbs_path = data_dir.join("start-hidden.vbs");
+        let escaped_exe = exe.display().to_string().replace('"', "\"\"");
+        let vbs = format!(
+            "Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"{escaped_exe}\"\" serve\", 0, False\r\n"
+        );
+        std::fs::write(&vbs_path, vbs).map_err(|e| e.to_string())?;
+
+        let cmd_val = format!("wscript.exe \"{}\"", vbs_path.display());
+        let out = std::process::Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "SwitchGate",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &cmd_val,
+                "/f",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).to_string());
+        }
+        println!("SwitchGate registered for silent Windows logon startup.");
+        println!("Launcher: {}", vbs_path.display());
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = data_dir;
+        Err("install-autostart is currently implemented for Windows only".into())
+    }
+}
+
+fn run_uninstall_autostart(data_dir: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "SwitchGate",
+                "/f",
+            ])
+            .output();
+        let _ = std::fs::remove_file(data_dir.join("start-hidden.vbs"));
+        println!("SwitchGate removed from Windows logon startup.");
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = data_dir;
+        Err("uninstall-autostart is currently implemented for Windows only".into())
+    }
 }
 
 fn run_enable(env_path: PathBuf, data_dir: PathBuf, client: ClientTarget) -> Result<(), String> {
