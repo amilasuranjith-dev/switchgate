@@ -1,3 +1,4 @@
+use crate::clients::autostart::{install_autostart, is_autostart_enabled, uninstall_autostart};
 use crate::clients::claude::{
     ClaudeMode, claude_status, default_claude_settings_path, enable_claude_switchgate,
     revert_claude_switchgate,
@@ -6,13 +7,13 @@ use crate::clients::opencode::{
     default_opencode_config_path, disable_opencode_switchgate, enable_opencode_switchgate,
     is_opencode_enabled,
 };
-use crate::config::RoutingMode;
+use crate::config::{AuthHeaderMode, KeyProfile, RoutingMode, is_valid_key_id};
 use crate::proxy::handler::ProxyState;
 use crate::proxy::router::{KeyHealth, UsageLevel, compute_usage_level};
 use crate::proxy::sse::TokenUsage;
 use crate::security::{
     apply_security_headers, constant_time_eq, generate_token, is_valid_loopback_host,
-    is_valid_loopback_origin,
+    is_valid_loopback_origin, mask_secret, validate_upstream_base_url,
 };
 use crate::storage::db::{AlertRow, current_period_key};
 use axum::{
@@ -216,7 +217,11 @@ struct KeyView {
     id: String,
     label: String,
     masked_key: String,
+    base_url: String,
     base_url_host: String,
+    auth_header: AuthHeaderMode,
+    warn_pct: u8,
+    auto_switch_pct: u8,
     configured: bool,
     health: KeyHealth,
     usage_level: UsageLevel,
@@ -234,6 +239,7 @@ struct DashboardState {
     upstream_proxy_mode: String,
     claude_mode: ClaudeMode,
     opencode_enabled: bool,
+    autostart_enabled: bool,
     active_key_id: Option<String>,
     keys: Vec<KeyView>,
     recent_alerts: Vec<AlertRow>,
@@ -271,7 +277,11 @@ pub async fn api_state(State(state): State<Arc<AdminState>>, headers: HeaderMap)
                 id: k.id.clone(),
                 label: k.label.clone(),
                 masked_key: k.masked_key.clone(),
+                base_url: k.base_url.clone(),
                 base_url_host,
+                auth_header: k.auth_header,
+                warn_pct: k.warn_pct,
+                auto_switch_pct: k.auto_switch_pct,
                 configured,
                 health: state.proxy.router.get_health(&k.id, now),
                 usage_level,
@@ -293,6 +303,7 @@ pub async fn api_state(State(state): State<Arc<AdminState>>, headers: HeaderMap)
 
     let claude_mode = claude_status(&default_claude_settings_path(), cfg.port);
     let opencode_enabled = is_opencode_enabled(&default_opencode_config_path());
+    let autostart_enabled = is_autostart_enabled(&cfg.data_dir);
 
     Json(DashboardState {
         port: cfg.port,
@@ -301,6 +312,7 @@ pub async fn api_state(State(state): State<Arc<AdminState>>, headers: HeaderMap)
         upstream_proxy_mode,
         claude_mode,
         opencode_enabled,
+        autostart_enabled,
         active_key_id: state.proxy.router.active_key_id(),
         keys,
         recent_alerts: alerts,
@@ -487,4 +499,176 @@ pub async fn api_events(State(state): State<Arc<AdminState>>, headers: HeaderMap
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct UpsertKeyRequest {
+    id: String,
+    label: String,
+    base_url: String,
+    api_key: Option<String>,
+    auth_header: AuthHeaderMode,
+    monthly_limit: u64,
+    warn_pct: u8,
+    auto_switch_pct: u8,
+}
+
+/// Add or update a key profile safely through the dashboard UI.
+/// Persists atomically to external `%APPDATA%\switchgate\.env` with owner-only ACL.
+/// Never echoes the raw API key back to the browser.
+pub async fn api_upsert_key(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertKeyRequest>,
+) -> Response {
+    if !state.verify_session(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let id = body.id.trim();
+    if !is_valid_key_id(id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Invalid key ID (use letters, numbers, _ or -)" })),
+        )
+            .into_response();
+    }
+
+    let mut cfg = (*state.proxy.config_store.current()).clone();
+    let clean_url = match validate_upstream_base_url(&body.base_url, cfg.allow_private_ips, false) {
+        Ok(u) => u,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let existing_secret = cfg
+        .find_key(id)
+        .map(|k| k.api_key.expose_secret().to_string())
+        .unwrap_or_default();
+    let new_raw_key = body
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or(existing_secret);
+
+    if new_raw_key.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "API key is required for a new key profile" })),
+        )
+            .into_response();
+    }
+
+    let label = if body.label.trim().is_empty() {
+        id.to_string()
+    } else {
+        body.label.trim().to_string()
+    };
+
+    let profile = KeyProfile {
+        id: id.to_string(),
+        label,
+        base_url: clean_url,
+        masked_key: mask_secret(&new_raw_key),
+        api_key: secrecy::SecretString::from(new_raw_key),
+        auth_header: body.auth_header,
+        monthly_limit: body.monthly_limit.max(1),
+        warn_pct: body.warn_pct.clamp(1, 100),
+        auto_switch_pct: body.auto_switch_pct.clamp(1, 100),
+    };
+
+    if let Some(slot) = cfg.keys.iter_mut().find(|k| k.id == id) {
+        *slot = profile;
+    } else {
+        cfg.keys.push(profile);
+    }
+
+    match state.proxy.config_store.save_and_swap(cfg) {
+        Ok(_) => {
+            state.proxy.router.clear_key_health(id);
+            state.proxy.emit_event(
+                "key_saved",
+                Some(id.to_string()),
+                "Saved key profile to external .env",
+            );
+            Json(serde_json::json!({ "ok": true, "id": id })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn api_delete_key(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !state.verify_session(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut cfg = (*state.proxy.config_store.current()).clone();
+    let before = cfg.keys.len();
+    cfg.keys.retain(|k| k.id != id);
+    if cfg.keys.len() == before {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.proxy.config_store.save_and_swap(cfg) {
+        Ok(_) => {
+            state.proxy.emit_event(
+                "key_deleted",
+                Some(id),
+                "Removed key profile from external .env",
+            );
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn api_toggle_autostart(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Json(body): Json<ToggleRequest>,
+) -> Response {
+    if !state.verify_session(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let data_dir = state.proxy.config_store.current().data_dir.clone();
+    let res = if body.enable {
+        install_autostart(&data_dir).map(|_| ())
+    } else {
+        uninstall_autostart(&data_dir)
+    };
+    match res {
+        Ok(()) => {
+            state.proxy.emit_event(
+                "autostart_changed",
+                None,
+                if body.enable {
+                    "Windows logon autostart enabled"
+                } else {
+                    "Windows logon autostart disabled"
+                },
+            );
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
 }

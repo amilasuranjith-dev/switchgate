@@ -134,7 +134,8 @@ pub fn parse_env_str(content: &str) -> HashMap<String, String> {
     map
 }
 
-fn is_valid_key_id(id: &str) -> bool {
+/// Validate key ID format (`[a-zA-Z0-9_-]+`, max 32 chars).
+pub fn is_valid_key_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 32
         && id
@@ -415,6 +416,103 @@ impl ConfigStore {
         self.inner.store(arc_next.clone());
         Ok(arc_next)
     }
+
+    /// Atomically persist an updated `AppConfig` to the external `.env` file (owner-only ACL)
+    /// and swap it into memory.
+    pub fn save_and_swap(&self, next: AppConfig) -> Result<Arc<AppConfig>, ConfigError> {
+        write_config_to_env(&next)?;
+        let arc_next = Arc::new(next);
+        self.inner.store(arc_next.clone());
+        Ok(arc_next)
+    }
+}
+
+/// Serialize `AppConfig` cleanly into the external `.env` file with owner-only ACL.
+pub fn write_config_to_env(cfg: &AppConfig) -> Result<(), ConfigError> {
+    if let Some(parent) = cfg.env_path.parent() {
+        fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
+    let mut out = String::with_capacity(2048);
+    out.push_str("# SwitchGate External Configuration (managed with owner-only ACL)\n");
+    out.push_str(&format!("SWITCHGATE_PORT={}\n", cfg.port));
+    out.push_str(&format!(
+        "SWITCHGATE_UPSTREAM_PROXY={}\n",
+        cfg.upstream_proxy.as_deref().unwrap_or("")
+    ));
+    out.push_str(&format!(
+        "SWITCHGATE_MAX_BODY_MB={}\n",
+        cfg.max_body_bytes / (1024 * 1024)
+    ));
+    out.push_str(&format!(
+        "SWITCHGATE_GLOBAL_BODY_BUDGET_MB={}\n",
+        cfg.global_body_budget_bytes / (1024 * 1024)
+    ));
+    out.push_str(&format!(
+        "SWITCHGATE_MONTHLY_RESET_DAY={}\n",
+        cfg.monthly_reset_day
+    ));
+    out.push_str(&format!("SWITCHGATE_TIMEZONE={}\n", cfg.timezone));
+    out.push_str(&format!(
+        "SWITCHGATE_CACHE_READ_WEIGHT={}\n",
+        cfg.cache_read_weight
+    ));
+    out.push_str(&format!(
+        "SWITCHGATE_ROUTING_MODE={}\n",
+        match cfg.routing_mode {
+            RoutingMode::Auto => "auto",
+            RoutingMode::Manual => "manual",
+        }
+    ));
+    if cfg.allow_private_ips {
+        out.push_str("SWITCHGATE_ALLOW_PRIVATE_IPS=true\n");
+    }
+
+    let ids: Vec<&str> = cfg.keys.iter().map(|k| k.id.as_str()).collect();
+    out.push_str(&format!("\nSWITCHGATE_KEYS={}\n", ids.join(",")));
+
+    for k in &cfg.keys {
+        let p = format!("SWITCHGATE_KEY_{}_", k.id);
+        let header = match k.auth_header {
+            AuthHeaderMode::XApiKey => "x-api-key",
+            AuthHeaderMode::Bearer => "bearer",
+        };
+        out.push_str(&format!("\n# {}\n", k.label));
+        out.push_str(&format!("{p}LABEL={}\n", sanitize_env_val(&k.label)));
+        out.push_str(&format!("{p}BASE_URL={}\n", sanitize_env_val(&k.base_url)));
+        out.push_str(&format!(
+            "{p}API_KEY={}\n",
+            sanitize_env_val(k.api_key.expose_secret())
+        ));
+        out.push_str(&format!("{p}AUTH_HEADER={header}\n"));
+        out.push_str(&format!("{p}MONTHLY_LIMIT={}\n", k.monthly_limit));
+        out.push_str(&format!("{p}WARN_PCT={}\n", k.warn_pct));
+        out.push_str(&format!("{p}AUTO_SWITCH_PCT={}\n", k.auto_switch_pct));
+    }
+
+    let tmp_path = cfg.env_path.with_extension("env.tmp");
+    fs::write(&tmp_path, &out).map_err(|source| ConfigError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    let _ = enforce_owner_only_acl(&tmp_path);
+
+    if fs::rename(&tmp_path, &cfg.env_path).is_err() {
+        fs::copy(&tmp_path, &cfg.env_path).map_err(|source| ConfigError::Io {
+            path: cfg.env_path.clone(),
+            source,
+        })?;
+        let _ = fs::remove_file(&tmp_path);
+    }
+    let _ = enforce_owner_only_acl(&cfg.env_path);
+    Ok(())
+}
+
+fn sanitize_env_val(v: &str) -> String {
+    v.replace(['\r', '\n'], "").trim().to_string()
 }
 
 #[cfg(test)]

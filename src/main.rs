@@ -8,10 +8,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use switchgate::admin::api::{
-    AdminState, api_activate_key, api_events, api_exchange, api_issue_code, api_reload,
-    api_reset_key, api_set_mode, api_state, api_toggle_claude, api_toggle_opencode,
-    security_middleware, serve_app_js, serve_index, serve_styles,
+    AdminState, api_activate_key, api_delete_key, api_events, api_exchange, api_issue_code,
+    api_reload, api_reset_key, api_set_mode, api_state, api_toggle_autostart, api_toggle_claude,
+    api_toggle_opencode, api_upsert_key, security_middleware, serve_app_js, serve_index,
+    serve_styles,
 };
+use switchgate::clients::autostart::{install_autostart, uninstall_autostart};
 use switchgate::clients::claude::{
     claude_status, default_claude_settings_path, enable_claude_switchgate, revert_claude_switchgate,
 };
@@ -203,10 +205,13 @@ async fn run_serve(
         .route("/api/auth/exchange", post(api_exchange))
         .route("/api/state", get(api_state))
         .route("/api/events", get(api_events))
+        .route("/api/keys/upsert", post(api_upsert_key))
         .route("/api/keys/{id}/activate", post(api_activate_key))
         .route("/api/keys/{id}/reset", post(api_reset_key))
+        .route("/api/keys/{id}/delete", post(api_delete_key))
         .route("/api/mode", post(api_set_mode))
         .route("/api/reload", post(api_reload))
+        .route("/api/autostart", post(api_toggle_autostart))
         .route("/api/clients/claude", post(api_toggle_claude))
         .route("/api/clients/opencode", post(api_toggle_opencode))
         .layer(middleware::from_fn_with_state(
@@ -311,67 +316,16 @@ fn open_browser(url: &str) {
 }
 
 fn run_install_autostart(data_dir: &std::path::Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-        let vbs_path = data_dir.join("start-hidden.vbs");
-        let escaped_exe = exe.display().to_string().replace('"', "\"\"");
-        let vbs = format!(
-            "Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"{escaped_exe}\"\" serve\", 0, False\r\n"
-        );
-        std::fs::write(&vbs_path, vbs).map_err(|e| e.to_string())?;
-
-        let cmd_val = format!("wscript.exe \"{}\"", vbs_path.display());
-        let out = std::process::Command::new("reg")
-            .args([
-                "add",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "SwitchGate",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &cmd_val,
-                "/f",
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).to_string());
-        }
-        println!("SwitchGate registered for silent Windows logon startup.");
-        println!("Launcher: {}", vbs_path.display());
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = data_dir;
-        Err("install-autostart is currently implemented for Windows only".into())
-    }
+    let launcher = install_autostart(data_dir)?;
+    println!("SwitchGate registered for silent Windows logon startup.");
+    println!("Launcher: {launcher}");
+    Ok(())
 }
 
 fn run_uninstall_autostart(data_dir: &std::path::Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("reg")
-            .args([
-                "delete",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "SwitchGate",
-                "/f",
-            ])
-            .output();
-        let _ = std::fs::remove_file(data_dir.join("start-hidden.vbs"));
-        println!("SwitchGate removed from Windows logon startup.");
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = data_dir;
-        Err("uninstall-autostart is currently implemented for Windows only".into())
-    }
+    uninstall_autostart(data_dir)?;
+    println!("SwitchGate removed from Windows logon startup.");
+    Ok(())
 }
 
 fn run_enable(env_path: PathBuf, data_dir: PathBuf, client: ClientTarget) -> Result<(), String> {

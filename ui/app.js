@@ -63,6 +63,10 @@
     $("mode-manual").classList.toggle("active", st.routing_mode === "manual");
     $("mode-auto").classList.toggle("active", st.routing_mode === "auto");
 
+    const autoBtn = $("btn-autostart");
+    autoBtn.textContent = st.autostart_enabled ? "Auto-Start: On" : "Auto-Start: Off";
+    autoBtn.className = st.autostart_enabled ? "btn btn-primary" : "btn btn-outline";
+
     const claudeActive = st.claude_mode === "switchgate_proxy";
     const claudeBadge = $("claude-badge");
     claudeBadge.textContent = claudeActive ? "SwitchGate Proxy" : "Primary OAuth";
@@ -200,6 +204,11 @@
       await refreshState();
     });
 
+    const editBtn = document.createElement("button");
+    editBtn.className = "btn btn-outline";
+    editBtn.textContent = "Edit";
+    editBtn.addEventListener("click", () => openKeyModal(k));
+
     const resetBtn = document.createElement("button");
     resetBtn.className = "btn btn-outline";
     resetBtn.textContent = "Reset";
@@ -209,6 +218,7 @@
     });
 
     actions.appendChild(actBtn);
+    actions.appendChild(editBtn);
     actions.appendChild(resetBtn);
     card.appendChild(actions);
 
@@ -293,6 +303,42 @@
       await apiFetch("/api/reload", { method: "POST" });
       await refreshState();
     });
+    $("btn-autostart").addEventListener("click", async () => {
+      if (!currentState) return;
+      await apiFetch("/api/autostart", {
+        method: "POST",
+        body: JSON.stringify({ enable: !currentState.autostart_enabled }),
+      });
+      await refreshState();
+    });
+    $("btn-add-key").addEventListener("click", () => openKeyModal(null));
+    $("btn-close-modal").addEventListener("click", closeKeyModal);
+    $("btn-cancel-modal").addEventListener("click", closeKeyModal);
+    $("key-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("modal-error").classList.add("hidden");
+      try {
+        const payload = {
+          id: $("f-id").value.trim(),
+          label: $("f-label").value.trim(),
+          base_url: $("f-url").value.trim(),
+          api_key: $("f-key").value.trim() || null,
+          auth_header: $("f-auth").value,
+          monthly_limit: Number($("f-limit").value),
+          warn_pct: Number($("f-warn").value),
+          auto_switch_pct: Number($("f-autoswitch").value),
+        };
+        await apiFetch("/api/keys/upsert", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        closeKeyModal();
+        await refreshState();
+      } catch (err) {
+        $("modal-error").textContent = err.message;
+        $("modal-error").classList.remove("hidden");
+      }
+    });
     $("btn-toggle-claude").addEventListener("click", async () => {
       if (!currentState) return;
       const enable = currentState.claude_mode !== "switchgate_proxy";
@@ -326,6 +372,40 @@
         $("auth-error").classList.remove("hidden");
       }
     });
+  }
+
+  function openKeyModal(existing) {
+    $("modal-error").classList.add("hidden");
+    $("f-key").value = "";
+    if (existing) {
+      $("modal-title").textContent = `Edit ${existing.label}`;
+      $("f-id").value = existing.id;
+      $("f-id").disabled = true;
+      $("f-label").value = existing.label;
+      $("f-url").value = existing.base_url || "";
+      $("f-auth").value = existing.auth_header || "x-api-key";
+      $("f-limit").value = existing.monthly_limit || 5000000;
+      $("f-warn").value = existing.warn_pct || 80;
+      $("f-autoswitch").value = existing.auto_switch_pct || 95;
+      $("f-key-hint").textContent = "API Key (leave blank to keep existing key)";
+    } else {
+      const nextNum = (currentState && currentState.keys ? currentState.keys.length : 0) + 1;
+      $("modal-title").textContent = "Add API Key";
+      $("f-id").value = `key${nextNum}`;
+      $("f-id").disabled = false;
+      $("f-label").value = `Account ${nextNum}`;
+      $("f-url").value = "";
+      $("f-auth").value = "x-api-key";
+      $("f-limit").value = 5000000;
+      $("f-warn").value = 80;
+      $("f-autoswitch").value = 95;
+      $("f-key-hint").textContent = "API Key (stored only in external .env)";
+    }
+    $("key-modal").classList.remove("hidden");
+  }
+
+  function closeKeyModal() {
+    $("key-modal").classList.add("hidden");
   }
 
   async function boot() {
