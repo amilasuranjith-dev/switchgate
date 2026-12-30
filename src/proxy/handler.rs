@@ -6,7 +6,7 @@ use crate::proxy::router::{
 };
 use crate::proxy::sse::{SseObserver, TokenUsage, parse_non_streaming_usage};
 use crate::proxy::transport::build_upstream_client;
-use crate::security::{constant_time_eq, normalize_upstream_url};
+use crate::security::{constant_time_eq, is_valid_loopback_host, normalize_upstream_url};
 use crate::storage::db::{Ledger, UsageRecord, current_period_key};
 use axum::{
     body::Body,
@@ -120,6 +120,19 @@ pub async fn handle_hello_probe() -> impl IntoResponse {
 }
 
 pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Request) -> Response {
+    let cfg = state.config_store.current();
+
+    // Block DNS rebinding on proxy routes too (skip only when Host is absent in HTTP/2 tests)
+    if let Some(host) = req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        && !is_valid_loopback_host(host, cfg.port)
+        && !host.starts_with("127.0.0.1:")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
     if !verify_proxy_token(req.headers(), &state.local_token) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -128,7 +141,6 @@ pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Req
             .into_response();
     }
 
-    let cfg = state.config_store.current();
     let method = req.method().clone();
     let path_and_query = req
         .uri()
@@ -139,7 +151,30 @@ pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Req
     let client_name = detect_client_name(&inbound_headers);
     let is_count_tokens = path_and_query.contains("/count_tokens");
 
-    // Bound per-request body size and global in-flight body memory
+    // Pre-check Content-Length and acquire memory budget BEFORE buffering the request body
+    let declared_len = inbound_headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    if declared_len > cfg.max_body_bytes {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"request body exceeds SWITCHGATE_MAX_BODY_MB"}}"#,
+        )
+            .into_response();
+    }
+    let pre_permits = ((declared_len / (1024 * 1024)).max(1)) as u32;
+    let _budget_permit = match state
+        .body_budget
+        .clone()
+        .acquire_many_owned(pre_permits.min(64))
+        .await
+    {
+        Ok(p) => p,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+
     let body_bytes = match axum::body::to_bytes(req.into_body(), cfg.max_body_bytes).await {
         Ok(b) => b,
         Err(_) => {
@@ -149,17 +184,6 @@ pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Req
             )
                 .into_response();
         }
-    };
-
-    let permits_needed = ((body_bytes.len() / (1024 * 1024)).max(1)) as u32;
-    let _budget_permit = match state
-        .body_budget
-        .clone()
-        .acquire_many_owned(permits_needed.min(64))
-        .await
-    {
-        Ok(p) => p,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
 
     let period_key = current_period_key(cfg.monthly_reset_day);

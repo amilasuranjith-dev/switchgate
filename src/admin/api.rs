@@ -43,8 +43,10 @@ pub struct AdminState {
     pub proxy: Arc<ProxyState>,
     /// Single-use 30-second login codes (`code -> expires_epoch`)
     codes: Mutex<HashMap<String, i64>>,
-    /// Active browser session tokens (`session_token -> created_epoch`)
+    /// Active browser session tokens (`session_token -> expires_epoch`)
     sessions: Mutex<HashMap<String, i64>>,
+    /// Failed auth timestamps in the last 60 seconds (brute-force protection)
+    auth_failures: Mutex<Vec<i64>>,
 }
 
 impl AdminState {
@@ -53,7 +55,22 @@ impl AdminState {
             proxy,
             codes: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            auth_failures: Mutex::new(Vec::new()),
         }
+    }
+
+    fn is_auth_rate_limited(&self) -> bool {
+        let now = Utc::now().timestamp();
+        let mut fails = self.auth_failures.lock().expect("auth_failures lock");
+        fails.retain(|ts| now - *ts < 60);
+        fails.len() >= 10
+    }
+
+    fn record_auth_failure(&self) {
+        let now = Utc::now().timestamp();
+        let mut fails = self.auth_failures.lock().expect("auth_failures lock");
+        fails.retain(|ts| now - *ts < 60);
+        fails.push(now);
     }
 
     pub fn issue_one_time_code(&self) -> String {
@@ -82,10 +99,12 @@ impl AdminState {
         let tok = generate_token("sg_sess_");
         let now = Utc::now().timestamp();
         let mut map = self.sessions.lock().expect("sessions lock");
+        map.retain(|_, exp| *exp > now);
         if map.len() > 16 {
             map.clear();
         }
-        map.insert(tok.clone(), now);
+        // Expire browser sessions after 24 hours
+        map.insert(tok.clone(), now + 86_400);
         tok
     }
 
@@ -96,7 +115,9 @@ impl AdminState {
         else {
             return false;
         };
-        let map = self.sessions.lock().expect("sessions lock");
+        let now = Utc::now().timestamp();
+        let mut map = self.sessions.lock().expect("sessions lock");
+        map.retain(|_, exp| *exp > now);
         map.keys().any(|k| constant_time_eq(k, provided.trim()))
     }
 }
@@ -117,14 +138,23 @@ pub async fn security_middleware(
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    if req.method() == Method::POST
-        && let Some(origin) = req
+    if req.method() == Method::POST {
+        if let Some(origin) = req
             .headers()
             .get(http::header::ORIGIN)
             .and_then(|v| v.to_str().ok())
-        && !is_valid_loopback_origin(origin, port)
-    {
-        return StatusCode::FORBIDDEN.into_response();
+            && !is_valid_loopback_origin(origin, port)
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if let Some(fetch_site) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            && fetch_site.eq_ignore_ascii_case("cross-site")
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
     }
 
     let mut resp = next.run(req).await;
@@ -164,12 +194,16 @@ struct CodeResponse {
 
 /// Issue a 30-second single-use code for `switchgate ui` CLI bootstrap.
 pub async fn api_issue_code(State(state): State<Arc<AdminState>>, headers: HeaderMap) -> Response {
+    if state.is_auth_rate_limited() {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     let expected = state.proxy.local_token.expose_secret();
     let ok = headers
         .get("x-switchgate-local")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| constant_time_eq(v.trim(), expected));
     if !ok {
+        state.record_auth_failure();
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(CodeResponse {
@@ -194,6 +228,9 @@ pub async fn api_exchange(
     State(state): State<Arc<AdminState>>,
     Json(body): Json<ExchangeRequest>,
 ) -> Response {
+    if state.is_auth_rate_limited() {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     let authed = if let Some(ref c) = body.code {
         state.consume_code(c.trim())
     } else if let Some(ref t) = body.local_token {
@@ -203,6 +240,7 @@ pub async fn api_exchange(
     };
 
     if !authed {
+        state.record_auth_failure();
         return StatusCode::UNAUTHORIZED.into_response();
     }
 

@@ -1,3 +1,4 @@
+use crate::security::enforce_owner_only_acl;
 use std::path::Path;
 
 /// Check whether SwitchGate is currently registered for Windows logon autostart.
@@ -35,6 +36,7 @@ pub fn install_autostart(data_dir: &Path) -> Result<String, String> {
             "Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"{escaped_exe}\"\" serve\", 0, False\r\n"
         );
         std::fs::write(&vbs_path, vbs).map_err(|e| e.to_string())?;
+        let _ = enforce_owner_only_acl(&vbs_path);
 
         let cmd_val = format!("wscript.exe \"{}\"", vbs_path.display());
         let out = std::process::Command::new("reg")
