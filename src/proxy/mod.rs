@@ -1,4 +1,5 @@
 pub mod headers;
+pub mod sse;
 pub mod transport;
 
 #[cfg(test)]
