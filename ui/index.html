@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SwitchGate</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="auth-gate" class="gate hidden">
+    <div class="card gate-card">
+      <div class="brand-row">
+        <span class="brand-dot"></span>
+        <h1>SwitchGate</h1>
+      </div>
+      <p class="muted">Run <code>switchgate ui</code> in your terminal to open an authenticated session, or paste your local token below.</p>
+      <form id="unlock-form" class="stack">
+        <input id="token-input" type="password" placeholder="sg_local_..." autocomplete="off" required />
+        <button type="submit" class="btn btn-primary">Unlock Dashboard</button>
+      </form>
+      <p id="auth-error" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <div id="app" class="shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-dot online"></span>
+        <span class="brand-title">SwitchGate</span>
+        <span id="addr-badge" class="badge badge-muted">127.0.0.1:8787</span>
+        <span id="tunnel-badge" class="badge badge-muted">Direct / TUN</span>
+      </div>
+      <div class="topbar-right">
+        <div class="segmented" role="group" aria-label="Routing mode">
+          <button id="mode-manual" class="seg-btn" data-mode="manual">Manual</button>
+          <button id="mode-auto" class="seg-btn" data-mode="auto">Auto-Switch</button>
+        </div>
+        <button id="btn-reload" class="btn btn-outline">Reload .env</button>
+      </div>
+    </header>
+
+    <div id="warning-banner" class="banner hidden"></div>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Connected Clients</h2>
+        <span class="muted small">Changes apply safely with automatic backup. Restart open Claude Code sessions if needed.</span>
+      </div>
+      <div class="client-grid">
+        <div class="card client-card">
+          <div>
+            <div class="card-title-row">
+              <h3>Claude Code CLI</h3>
+              <span id="claude-badge" class="badge badge-muted">Primary OAuth</span>
+            </div>
+            <p class="muted small">Overrides <code>~/.claude/settings.json</code> via <code>ANTHROPIC_AUTH_TOKEN</code>. 1-click revert restores your primary email login.</p>
+          </div>
+          <button id="btn-toggle-claude" class="btn btn-primary">Switch to Proxy</button>
+        </div>
+
+        <div class="card client-card">
+          <div>
+            <div class="card-title-row">
+              <h3>OpenCode</h3>
+              <span id="opencode-badge" class="badge badge-muted">Not Synced</span>
+            </div>
+            <p class="muted small">Adds <code>switchgate</code> provider in JSONC without modifying existing providers or comments.</p>
+          </div>
+          <button id="btn-toggle-opencode" class="btn btn-outline">Enable Provider</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>API Key Pool</h2>
+        <span id="period-label" class="muted small">Period: --</span>
+      </div>
+      <div id="keys-grid" class="keys-grid"></div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Recent Activity & Alerts</h2>
+        <span id="sse-badge" class="badge badge-muted">Connecting...</span>
+      </div>
+      <div class="card">
+        <ul id="alerts-list" class="alerts-list"></ul>
+      </div>
+    </section>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
