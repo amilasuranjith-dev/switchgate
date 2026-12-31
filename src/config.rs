@@ -112,6 +112,7 @@ pub fn default_env_path() -> PathBuf {
 
 /// Parse a `.env` file strictly into a map without exporting anything into process env.
 pub fn parse_env_str(content: &str) -> HashMap<String, String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut map = HashMap::new();
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -124,13 +125,21 @@ pub fn parse_env_str(content: &str) -> HashMap<String, String> {
             if key.is_empty() {
                 continue;
             }
-            let mut val = v.trim().to_string();
-            if ((val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\'')))
-                && val.len() >= 2
+            let raw_val = v.trim();
+            let val = if ((raw_val.starts_with('"') && raw_val.ends_with('"'))
+                || (raw_val.starts_with('\'') && raw_val.ends_with('\'')))
+                && raw_val.len() >= 2
             {
-                val = val[1..val.len() - 1].to_string();
-            }
+                raw_val[1..raw_val.len() - 1].to_string()
+            } else {
+                // Strip unquoted inline comments preceded by whitespace (` # ...`)
+                raw_val
+                    .split(" #")
+                    .next()
+                    .unwrap_or(raw_val)
+                    .trim()
+                    .to_string()
+            };
             map.insert(key.to_string(), val);
         }
     }

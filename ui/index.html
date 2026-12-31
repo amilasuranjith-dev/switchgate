@@ -97,7 +97,7 @@
 
   <div id="key-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="card modal-card">
-      <div class="card-title-row" style="justify-content:space-between; margin-bottom:12px;">
+      <div class="card-title-row modal-head">
         <h3 id="modal-title">Add API Key</h3>
         <button id="btn-close-modal" class="btn btn-outline">Close</button>
       </div>
@@ -129,8 +129,8 @@
             </select>
           </label>
           <label class="field">
-            <span class="small muted">Monthly Token Limit</span>
-            <input id="f-limit" type="number" min="1000" step="1000" value="5000000" required />
+            <span class="small muted">Monthly Token Limit (0 = unlimited)</span>
+            <input id="f-limit" type="number" min="0" step="1" value="5000000" required />
           </label>
         </div>
         <div class="field-row">
@@ -144,7 +144,7 @@
           </label>
         </div>
         <p id="modal-error" class="error-text hidden"></p>
-        <div class="card-actions" style="justify-content:flex-end;">
+        <div class="card-actions modal-actions">
           <button type="button" id="btn-cancel-modal" class="btn btn-outline">Cancel</button>
           <button type="submit" class="btn btn-primary">Save to .env</button>
         </div>

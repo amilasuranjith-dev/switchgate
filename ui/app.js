@@ -306,27 +306,49 @@
     }
   }
 
+  function showActionError(err) {
+    const banner = $("warning-banner");
+    banner.textContent = err && err.message ? err.message : String(err);
+    banner.classList.remove("hidden");
+  }
+
+  async function runAction(fn) {
+    try {
+      await fn();
+    } catch (err) {
+      showActionError(err);
+    }
+  }
+
   function bindActions() {
-    $("mode-manual").addEventListener("click", async () => {
-      await apiFetch("/api/mode", { method: "POST", body: JSON.stringify({ mode: "manual" }) });
-      await refreshState();
-    });
-    $("mode-auto").addEventListener("click", async () => {
-      await apiFetch("/api/mode", { method: "POST", body: JSON.stringify({ mode: "auto" }) });
-      await refreshState();
-    });
-    $("btn-reload").addEventListener("click", async () => {
-      await apiFetch("/api/reload", { method: "POST" });
-      await refreshState();
-    });
-    $("btn-autostart").addEventListener("click", async () => {
-      if (!currentState) return;
-      await apiFetch("/api/autostart", {
-        method: "POST",
-        body: JSON.stringify({ enable: !currentState.autostart_enabled }),
-      });
-      await refreshState();
-    });
+    $("mode-manual").addEventListener("click", () =>
+      runAction(async () => {
+        await apiFetch("/api/mode", { method: "POST", body: JSON.stringify({ mode: "manual" }) });
+        await refreshState();
+      })
+    );
+    $("mode-auto").addEventListener("click", () =>
+      runAction(async () => {
+        await apiFetch("/api/mode", { method: "POST", body: JSON.stringify({ mode: "auto" }) });
+        await refreshState();
+      })
+    );
+    $("btn-reload").addEventListener("click", () =>
+      runAction(async () => {
+        await apiFetch("/api/reload", { method: "POST" });
+        await refreshState();
+      })
+    );
+    $("btn-autostart").addEventListener("click", () =>
+      runAction(async () => {
+        if (!currentState) return;
+        await apiFetch("/api/autostart", {
+          method: "POST",
+          body: JSON.stringify({ enable: !currentState.autostart_enabled }),
+        });
+        await refreshState();
+      })
+    );
     $("btn-add-key").addEventListener("click", () => openKeyModal(null));
     $("btn-close-modal").addEventListener("click", closeKeyModal);
     $("btn-cancel-modal").addEventListener("click", closeKeyModal);
@@ -355,18 +377,22 @@
         $("modal-error").classList.remove("hidden");
       }
     });
-    $("btn-toggle-claude").addEventListener("click", async () => {
-      if (!currentState) return;
-      const enable = currentState.claude_mode !== "switchgate_proxy";
-      await apiFetch("/api/clients/claude", { method: "POST", body: JSON.stringify({ enable }) });
-      await refreshState();
-    });
-    $("btn-toggle-opencode").addEventListener("click", async () => {
-      if (!currentState) return;
-      const enable = !currentState.opencode_enabled;
-      await apiFetch("/api/clients/opencode", { method: "POST", body: JSON.stringify({ enable }) });
-      await refreshState();
-    });
+    $("btn-toggle-claude").addEventListener("click", () =>
+      runAction(async () => {
+        if (!currentState) return;
+        const enable = currentState.claude_mode !== "switchgate_proxy";
+        await apiFetch("/api/clients/claude", { method: "POST", body: JSON.stringify({ enable }) });
+        await refreshState();
+      })
+    );
+    $("btn-toggle-opencode").addEventListener("click", () =>
+      runAction(async () => {
+        if (!currentState) return;
+        const enable = !currentState.opencode_enabled;
+        await apiFetch("/api/clients/opencode", { method: "POST", body: JSON.stringify({ enable }) });
+        await refreshState();
+      })
+    );
     $("unlock-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       $("auth-error").classList.add("hidden");
@@ -400,7 +426,7 @@
       $("f-label").value = existing.label;
       $("f-url").value = existing.base_url || "";
       $("f-auth").value = existing.auth_header || "x-api-key";
-      $("f-limit").value = existing.monthly_limit || 5000000;
+      $("f-limit").value = existing.monthly_limit ?? 5000000;
       $("f-warn").value = existing.warn_pct || 80;
       $("f-autoswitch").value = existing.auto_switch_pct || 95;
       $("f-key-hint").textContent = "API Key (leave blank to keep existing key)";

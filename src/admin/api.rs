@@ -658,7 +658,7 @@ pub async fn api_upsert_key(
         masked_key: mask_secret(&new_raw_key),
         api_key: secrecy::SecretString::from(new_raw_key),
         auth_header: body.auth_header,
-        monthly_limit: body.monthly_limit.max(1),
+        monthly_limit: body.monthly_limit,
         warn_pct: body.warn_pct.clamp(1, 100),
         auto_switch_pct: body.auto_switch_pct.clamp(1, 100),
     };
