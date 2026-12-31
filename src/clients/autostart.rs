@@ -1,13 +1,19 @@
 #[cfg(windows)]
-use crate::security::enforce_owner_only_acl;
+use crate::security::write_private_file;
 use std::path::Path;
+
+#[cfg(windows)]
+fn system32_exe(name: &str) -> std::path::PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    std::path::PathBuf::from(root).join("System32").join(name)
+}
 
 /// Check whether SwitchGate is currently registered for Windows logon autostart.
 pub fn is_autostart_enabled(data_dir: &Path) -> bool {
     #[cfg(windows)]
     {
         let vbs_exists = data_dir.join("start-hidden.vbs").exists();
-        let reg_ok = std::process::Command::new("reg")
+        let reg_ok = std::process::Command::new(system32_exe("reg.exe"))
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -26,6 +32,7 @@ pub fn is_autostart_enabled(data_dir: &Path) -> bool {
 }
 
 /// Register SwitchGate to start silently at Windows logon (no console window).
+/// Uses full System32 paths and UTF-16LE BOM for VBScript Unicode path safety.
 pub fn install_autostart(data_dir: &Path) -> Result<String, String> {
     #[cfg(windows)]
     {
@@ -36,11 +43,17 @@ pub fn install_autostart(data_dir: &Path) -> Result<String, String> {
         let vbs = format!(
             "Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"{escaped_exe}\"\" serve\", 0, False\r\n"
         );
-        std::fs::write(&vbs_path, vbs).map_err(|e| e.to_string())?;
-        let _ = enforce_owner_only_acl(&vbs_path);
+        // Write UTF-16LE with BOM so Windows Script Host handles non-ASCII paths cleanly
+        let mut utf16_bytes = Vec::with_capacity(2 + vbs.len() * 2);
+        utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for u in vbs.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        write_private_file(&vbs_path, &utf16_bytes).map_err(|e| e.to_string())?;
 
-        let cmd_val = format!("wscript.exe \"{}\"", vbs_path.display());
-        let out = std::process::Command::new("reg")
+        let wscript = system32_exe("wscript.exe");
+        let cmd_val = format!("\"{}\" \"{}\"", wscript.display(), vbs_path.display());
+        let out = std::process::Command::new(system32_exe("reg.exe"))
             .args([
                 "add",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -70,7 +83,7 @@ pub fn install_autostart(data_dir: &Path) -> Result<String, String> {
 pub fn uninstall_autostart(data_dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("reg")
+        let _ = std::process::Command::new(system32_exe("reg.exe"))
             .args([
                 "delete",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",

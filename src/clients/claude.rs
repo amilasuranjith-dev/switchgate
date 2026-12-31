@@ -319,18 +319,19 @@ pub(crate) fn atomic_write_verified(
         match fs::rename(&tmp_path, target_path) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                // On Windows, fs::rename over an existing file can fail with AlreadyExists/PermissionDenied
-                #[cfg(windows)]
-                if target_path.exists() && fs::copy(&tmp_path, target_path).is_ok() {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Ok(());
-                }
                 last_err = Some(e);
                 if attempt < 4 {
                     thread::sleep(Duration::from_millis(40 * (attempt + 1)));
                 }
             }
         }
+    }
+
+    // Only fall back to copy on Windows after all atomic rename retries fail
+    #[cfg(windows)]
+    if target_path.exists() && fs::copy(&tmp_path, target_path).is_ok() {
+        let _ = fs::remove_file(&tmp_path);
+        return Ok(());
     }
 
     let _ = fs::remove_file(&tmp_path);

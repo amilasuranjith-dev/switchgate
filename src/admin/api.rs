@@ -199,15 +199,15 @@ struct CodeResponse {
 
 /// Issue a 30-second single-use code for `switchgate ui` CLI bootstrap.
 pub async fn api_issue_code(State(state): State<Arc<AdminState>>, headers: HeaderMap) -> Response {
-    if state.is_auth_rate_limited() {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
     let expected = state.proxy.local_token.expose_secret();
     let ok = headers
         .get("x-switchgate-local")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| constant_time_eq(v.trim(), expected));
     if !ok {
+        if state.is_auth_rate_limited() {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
         state.record_auth_failure();
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -233,9 +233,6 @@ pub async fn api_exchange(
     State(state): State<Arc<AdminState>>,
     Json(body): Json<ExchangeRequest>,
 ) -> Response {
-    if state.is_auth_rate_limited() {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
     let authed = if let Some(ref c) = body.code {
         state.consume_code(c.trim())
     } else if let Some(ref t) = body.local_token {
@@ -245,6 +242,9 @@ pub async fn api_exchange(
     };
 
     if !authed {
+        if state.is_auth_rate_limited() {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
         state.record_auth_failure();
         return StatusCode::UNAUTHORIZED.into_response();
     }

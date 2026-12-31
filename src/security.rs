@@ -44,11 +44,11 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 /// Produce a safe masked preview of an API key for UI display.
 pub fn mask_secret(raw: &str) -> String {
     let trimmed = raw.trim();
-    let len = trimmed.len();
+    let len = trimmed.chars().count();
     if len == 0 {
         return String::from("(empty)");
     }
-    if len <= 10 {
+    if len < 20 {
         return String::from("****");
     }
     let prefix: String = trimmed.chars().take(4).collect();
@@ -105,12 +105,13 @@ pub fn validate_upstream_base_url(
         .ok_or_else(|| SecurityError::InvalidBaseUrl("missing host".into()))?;
 
     if !allow_private_ips {
-        if host_str.eq_ignore_ascii_case("localhost") {
+        let norm_host = host_str.trim_end_matches('.').to_ascii_lowercase();
+        if norm_host == "localhost" || norm_host.ends_with(".localhost") {
             return Err(SecurityError::InvalidBaseUrl(
                 "localhost is blocked as upstream".into(),
             ));
         }
-        if let Ok(ip) = host_str.trim_matches(['[', ']']).parse::<IpAddr>()
+        if let Ok(ip) = norm_host.trim_matches(['[', ']']).parse::<IpAddr>()
             && is_private_or_loopback_ip(ip)
         {
             return Err(SecurityError::InvalidBaseUrl(format!(
@@ -125,13 +126,19 @@ pub fn validate_upstream_base_url(
 fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
+                || is_cgnat
         }
         IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_or_loopback_ip(IpAddr::V4(mapped));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
@@ -259,7 +266,11 @@ pub fn enforce_owner_only_acl(path: &Path) -> Result<(), String> {
             return Err("USERNAME environment variable not set".into());
         }
         let grant = format!("{user}:(R,W)");
-        let status = std::process::Command::new("icacls")
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let icacls_exe = std::path::PathBuf::from(sys_root)
+            .join("System32")
+            .join("icacls.exe");
+        let status = std::process::Command::new(icacls_exe)
             .arg(path)
             .args(["/inheritance:r", "/grant:r", &grant])
             .output()

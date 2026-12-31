@@ -486,20 +486,29 @@ where
         let mut observer = SseObserver::new();
         let mut partial = false;
 
-        while let Some(item) = upstream.next().await {
-            match item {
-                Ok(chunk) => {
-                    observer.feed(&chunk);
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        // Downstream client disconnected: cancel upstream by dropping stream
-                        partial = true;
-                        break;
-                    }
-                }
-                Err(e) => {
+        loop {
+            tokio::select! {
+                _ = tx.closed() => {
+                    // Downstream client disconnected while upstream was silent: cancel upstream immediately
                     partial = true;
-                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                     break;
+                }
+                maybe_item = upstream.next() => {
+                    match maybe_item {
+                        Some(Ok(chunk)) => {
+                            observer.feed(&chunk);
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                partial = true;
+                                break;
+                            }
+                        }
+                        Some(Err(e)) => {
+                            partial = true;
+                            let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                            break;
+                        }
+                        None => break,
+                    }
                 }
             }
         }
