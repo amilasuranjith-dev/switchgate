@@ -14,7 +14,7 @@ I built SwitchGate because I got tired of manually editing `settings.json` every
 
 ## Why Rust
 
-On Windows 11, the release build (`switchgate.exe`) is **5.33 MB** with the UI, SQLite, TLS, and SOCKS5 support compiled in. At idle it uses **~2 MB private memory** (~11 MB working set) and basically **0% CPU**. No Node.js, Python, or Docker required.
+On Windows 11, the release build (`switchgate.exe`) is **~5.6 MB** with the UI, icon, SQLite, TLS, and SOCKS5 support compiled in. At idle it uses **~2 MB private memory** (~11 MB working set) and basically **0% CPU**. No Node.js, Python, or Docker required.
 
 ## Security notes
 
@@ -35,7 +35,7 @@ cargo build --release
 Then just double-click `target/release/switchgate.exe` (or run it with no arguments). It starts the local proxy if it is not running and opens the dashboard in your browser.
 
 From the dashboard you can:
-1. Click **+ Add Key** to add your API keys and base URLs (saved straight to your external `.env` file).
+1. Click **+ Add Key** to add your API keys and base URLs (saved straight to your external `.env` file; set monthly limit to `0` if you do not want a manual cap).
 2. Click **Switch to Proxy** / **Revert to Primary OAuth** for Claude Code CLI, or **Enable Provider** for OpenCode.
 3. Click **Auto-Start: On / Off** in the top bar to enable or disable silent startup on Windows logon.
 
