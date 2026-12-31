@@ -107,7 +107,7 @@ pub fn classify_http_status(
             retry_scope: RetryScope::None,
             alert_message: Some("Forbidden (403) from upstream; key left usable".into()),
         },
-        500 | 503 | 504 | 529 => FailureDecision {
+        500 | 502 | 503 | 504 | 529 => FailureDecision {
             new_health: Some(KeyHealth::Cooling {
                 until_epoch: now_epoch + 30,
                 reason: format!("upstream_{status}"),
@@ -161,7 +161,13 @@ pub struct KeyRouter {
 
 impl KeyRouter {
     pub fn new(cfg: &AppConfig) -> Self {
-        let initial_active = cfg.active_keys().first().map(|k| k.id.clone());
+        let configured = cfg.active_keys();
+        let initial_active = cfg
+            .active_key
+            .as_ref()
+            .filter(|id| configured.iter().any(|k| &k.id == *id))
+            .cloned()
+            .or_else(|| configured.first().map(|k| k.id.clone()));
         Self {
             active_key_id: RwLock::new(initial_active),
             routing_mode: RwLock::new(cfg.routing_mode),
@@ -231,8 +237,22 @@ impl KeyRouter {
         let now = Utc::now().timestamp();
         let mode = self.routing_mode();
 
-        // Ensure active_key_id points to a valid configured key
+        // In Manual mode, ONLY use the pinned active key (never switch to another account if deleted).
         let mut active_id = self.active_key_id();
+        if mode == RoutingMode::Manual {
+            if active_id.is_none() {
+                let first = configured[0].id.clone();
+                self.pin_key(&first);
+                active_id = Some(first);
+            }
+            let id = active_id?;
+            if tried.contains(&id) {
+                return None;
+            }
+            return configured.into_iter().find(|k| k.id == id);
+        }
+
+        // Auto mode: ensure active_key_id points to a configured key
         if active_id
             .as_deref()
             .is_none_or(|id| !configured.iter().any(|k| k.id == id))
@@ -242,30 +262,35 @@ impl KeyRouter {
             active_id = Some(first);
         }
 
-        // In Manual mode, ONLY use the pinned active key (never switch to another key).
-        if mode == RoutingMode::Manual {
-            let id = active_id?;
-            if tried.contains(&id) {
-                return None;
-            }
-            return configured.into_iter().find(|k| k.id == id);
-        }
-
-        // Auto mode: prefer sticky active key if healthy and below auto_switch_pct
+        // Pass 1: prefer sticky active key if healthy and below auto_switch_pct
         if let Some(ref id) = active_id
             && !tried.contains(id)
             && let Some(k) = configured.iter().copied().find(|k| k.id == *id)
-            && self.is_auto_eligible(k, totals, cfg.cache_read_weight, now, required_diff_gateway)
+            && self.is_auto_eligible(
+                k,
+                totals,
+                cfg.cache_read_weight,
+                now,
+                required_diff_gateway,
+                true,
+            )
         {
             return Some(k);
         }
 
-        // Otherwise pick next healthy eligible key and promote via CAS
+        // Pass 1b: pick next healthy key below auto_switch_pct and promote via CAS
         for k in &configured {
             if tried.contains(&k.id) {
                 continue;
             }
-            if self.is_auto_eligible(k, totals, cfg.cache_read_weight, now, required_diff_gateway) {
+            if self.is_auto_eligible(
+                k,
+                totals,
+                cfg.cache_read_weight,
+                now,
+                required_diff_gateway,
+                true,
+            ) {
                 if let Some(ref expected) = active_id {
                     self.compare_and_swap_active(expected, &k.id);
                 } else {
@@ -273,6 +298,39 @@ impl KeyRouter {
                 }
                 return Some(k);
             }
+        }
+
+        // Pass 2 (Option A fallback): all healthy keys are past auto_switch_pct;
+        // fall back to the healthy key with the lowest usage % so requests are not hard-blocked.
+        let best_fallback = configured
+            .iter()
+            .copied()
+            .filter(|k| {
+                !tried.contains(&k.id)
+                    && self.is_auto_eligible(
+                        k,
+                        totals,
+                        cfg.cache_read_weight,
+                        now,
+                        required_diff_gateway,
+                        false,
+                    )
+            })
+            .min_by(|a, b| {
+                let ua = totals.get(&a.id).cloned().unwrap_or_default();
+                let ub = totals.get(&b.id).cloned().unwrap_or_default();
+                let (_, pa, _) = compute_usage_level(&ua, a, cfg.cache_read_weight);
+                let (_, pb, _) = compute_usage_level(&ub, b, cfg.cache_read_weight);
+                pa.total_cmp(&pb)
+            });
+
+        if let Some(k) = best_fallback {
+            if let Some(ref expected) = active_id {
+                self.compare_and_swap_active(expected, &k.id);
+            } else {
+                self.pin_key(&k.id);
+            }
+            return Some(k);
         }
         None
     }
@@ -311,6 +369,7 @@ impl KeyRouter {
         cache_read_weight: f64,
         now_epoch: i64,
         required_diff_gateway: Option<&str>,
+        enforce_threshold: bool,
     ) -> bool {
         if let Some(prev_gw) = required_diff_gateway
             && key.base_url == prev_gw
@@ -319,6 +378,9 @@ impl KeyRouter {
         }
         if !matches!(self.get_health(&key.id, now_epoch), KeyHealth::Ok) {
             return false;
+        }
+        if !enforce_threshold || key.monthly_limit == 0 {
+            return true;
         }
         let usage = totals.get(&key.id).cloned().unwrap_or_default();
         let (_, pct, _) = compute_usage_level(&usage, key, cache_read_weight);
@@ -354,6 +416,7 @@ mod tests {
             timezone: "UTC".into(),
             cache_read_weight: 0.1,
             routing_mode: mode,
+            active_key: None,
             allow_private_ips: false,
             keys: vec![
                 mk("k1", "https://gw1.example.com/v1"),

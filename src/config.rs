@@ -78,6 +78,7 @@ pub struct AppConfig {
     pub timezone: String,
     pub cache_read_weight: f64,
     pub routing_mode: RoutingMode,
+    pub active_key: Option<String>,
     pub allow_private_ips: bool,
     pub keys: Vec<KeyProfile>,
     pub env_path: PathBuf,
@@ -245,6 +246,11 @@ pub fn load_config_from_path(
         _ => RoutingMode::Manual,
     };
 
+    let active_key = map
+        .get("SWITCHGATE_ACTIVE_KEY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let allow_private_ips = matches!(
         map.get("SWITCHGATE_ALLOW_PRIVATE_IPS")
             .map(|s| s.to_ascii_lowercase())
@@ -366,6 +372,7 @@ pub fn load_config_from_path(
         timezone,
         cache_read_weight,
         routing_mode,
+        active_key,
         allow_private_ips,
         keys,
         env_path: env_path.to_path_buf(),
@@ -516,6 +523,12 @@ pub fn write_config_to_env(cfg: &AppConfig) -> Result<(), ConfigError> {
             RoutingMode::Manual => "manual",
         }
     ));
+    if let Some(ref active) = cfg.active_key {
+        out.push_str(&format!(
+            "SWITCHGATE_ACTIVE_KEY={}\n",
+            sanitize_env_val(active)
+        ));
+    }
     if cfg.allow_private_ips {
         out.push_str("SWITCHGATE_ALLOW_PRIVATE_IPS=true\n");
     }

@@ -375,6 +375,17 @@ pub async fn api_activate_key(
     if cfg.find_key(&id).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if let Err(e) = state
+        .proxy
+        .config_store
+        .update(|c| c.active_key = Some(id.clone()))
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
     state.proxy.router.pin_key(&id);
     state.proxy.router.clear_key_health(&id);
     state.proxy.emit_event(
