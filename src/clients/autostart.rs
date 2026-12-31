@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use crate::security::enforce_owner_only_acl;
 use std::path::Path;
 

@@ -255,7 +255,18 @@
   }
 
   // Authenticated SSE over fetch() so we never put tokens in URLs or rely on cookies.
+  let sseRunning = false;
   async function connectSse() {
+    if (sseRunning) return;
+    sseRunning = true;
+    try {
+      await sseLoop();
+    } finally {
+      sseRunning = false;
+    }
+  }
+
+  async function sseLoop() {
     const badge = $("sse-badge");
     while (true) {
       const tok = getSessionToken();
@@ -264,6 +275,11 @@
         const res = await fetch("/api/events", {
           headers: { "X-SwitchGate-Token": tok, Accept: "text/event-stream" },
         });
+        if (res.status === 401) {
+          sessionStorage.removeItem(TOKEN_KEY);
+          showGate();
+          return;
+        }
         if (!res.ok || !res.body) throw new Error("SSE error");
         badge.textContent = "Live";
         badge.className = "badge badge-ok";

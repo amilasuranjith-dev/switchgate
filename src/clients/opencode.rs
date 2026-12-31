@@ -1,4 +1,4 @@
-use crate::clients::claude::{ClientSwitchError, atomic_write_verified};
+use crate::clients::claude::{ClientSwitchError, atomic_write_verified, resolve_symlink};
 use jsonc_parser::ast::{Object, ObjectProp, Value as AstValue};
 use jsonc_parser::common::Ranged;
 use jsonc_parser::{ParseOptions, parse_to_ast};
@@ -39,6 +39,7 @@ pub fn enable_opencode_switchgate(
     port: u16,
     local_token: &str,
 ) -> Result<(), ClientSwitchError> {
+    let config_path = &resolve_symlink(config_path);
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent).map_err(|source| ClientSwitchError::Io {
             path: parent.to_path_buf(),
@@ -52,7 +53,7 @@ pub fn enable_opencode_switchgate(
             source,
         })?
     } else {
-        "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"providers\": {}\n}\n"
+        "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"provider\": {}\n}\n"
             .to_string()
     };
 
@@ -65,8 +66,15 @@ pub fn enable_opencode_switchgate(
     };
 
     // OpenCode's @ai-sdk/anthropic expects baseURL ending in `/v1`
+    let native_v2 = find_providers_object(&root).is_some_and(|(key, _)| key == "providers");
+    // V1 `provider` entries use npm/options; V2 `providers` entries use package/settings.
+    let (pkg_key, pkg, opt_key) = if native_v2 {
+        ("package", "aisdk:@ai-sdk/anthropic", "settings")
+    } else {
+        ("npm", "@ai-sdk/anthropic", "options")
+    };
     let sg_block = format!(
-        "\"switchgate\": {{\n      \"npm\": \"@ai-sdk/anthropic\",\n      \"name\": \"SwitchGate Local Router\",\n      \"options\": {{\n        \"baseURL\": \"http://127.0.0.1:{port}/v1\",\n        \"apiKey\": \"{local_token}\"\n      }},\n      \"models\": {{\n        \"claude-haiku-5-5\": {{\n          \"name\": \"Claude Haiku 5.5 (SwitchGate)\"\n        }}\n      }}\n    }}"
+        "\"switchgate\": {{\n      \"{pkg_key}\": \"{pkg}\",\n      \"name\": \"SwitchGate Local Router\",\n      \"{opt_key}\": {{\n        \"baseURL\": \"http://127.0.0.1:{port}/v1\",\n        \"apiKey\": \"{local_token}\"\n      }},\n      \"models\": {{\n        \"claude-haiku-5-5\": {{\n          \"name\": \"Claude Haiku 5.5 (SwitchGate)\"\n        }}\n      }}\n    }}"
     );
 
     let updated = if let Some((_, providers_obj)) = find_providers_object(&root) {
@@ -97,8 +105,8 @@ pub fn enable_opencode_switchgate(
             out
         }
     } else {
-        // Neither `provider` nor `providers` existed yet: add native v2 `providers`
-        let providers_prop = format!("\"providers\": {{\n    {sg_block}\n  }}");
+        // Neither `provider` nor `providers` existed yet: add `provider`, which V1 needs and V2 still reads
+        let providers_prop = format!("\"provider\": {{\n    {sg_block}\n  }}");
         if let Some(last_prop) = root.properties.last() {
             let insert_at = last_prop.range().end;
             let mut out = String::with_capacity(original_raw.len() + providers_prop.len() + 16);
@@ -128,6 +136,7 @@ pub fn disable_opencode_switchgate(config_path: &Path) -> Result<(), ClientSwitc
     if !config_path.exists() {
         return Ok(());
     }
+    let config_path = &resolve_symlink(config_path);
     let original_raw = fs::read_to_string(config_path).map_err(|source| ClientSwitchError::Io {
         path: config_path.to_path_buf(),
         source,

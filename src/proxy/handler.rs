@@ -37,6 +37,8 @@ pub struct ProxyState {
     pub ledger: Ledger,
     pub local_token: SecretString,
     pub body_budget: Arc<Semaphore>,
+    /// Fixed at startup; a request must never ask for more permits than exist.
+    pub body_budget_permits: u32,
     pub events_tx: broadcast::Sender<LiveEvent>,
     pub client: std::sync::RwLock<reqwest::Client>,
 }
@@ -59,6 +61,7 @@ impl ProxyState {
             ledger,
             local_token,
             body_budget: Arc::new(Semaphore::new(budget_mb)),
+            body_budget_permits: budget_mb as u32,
             events_tx,
             client: std::sync::RwLock::new(client),
         })
@@ -156,7 +159,11 @@ pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Req
         .get(http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
+        // Chunked bodies declare no length: reserve the worst case.
+        .unwrap_or(match method {
+            Method::GET | Method::HEAD => 0,
+            _ => cfg.max_body_bytes,
+        });
     if declared_len > cfg.max_body_bytes {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -164,11 +171,11 @@ pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Req
         )
             .into_response();
     }
-    let pre_permits = ((declared_len / (1024 * 1024)).max(1)) as u32;
+    let pre_permits = (declared_len.div_ceil(1024 * 1024).max(1)) as u32;
     let _budget_permit = match state
         .body_budget
         .clone()
-        .acquire_many_owned(pre_permits.min(64))
+        .acquire_many_owned(pre_permits.min(state.body_budget_permits))
         .await
     {
         Ok(p) => p,
@@ -186,8 +193,19 @@ pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Req
         }
     };
 
+    // The upload may have taken a while: route with the config as it is now.
+    let cfg = state.config_store.current();
     let period_key = current_period_key(cfg.monthly_reset_day);
-    let totals = state.ledger.monthly_totals(&period_key).unwrap_or_default();
+    // Only Auto mode uses totals. Keep SQLite off the two async worker threads.
+    let totals = if state.router.routing_mode() == RoutingMode::Auto {
+        let (ledger, period) = (state.ledger.clone(), period_key.clone());
+        tokio::task::spawn_blocking(move || ledger.monthly_totals(&period).unwrap_or_default())
+            .await
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let mut last_failure: Option<Response> = None;
     let mut tried = HashSet::new();
     let mut diff_gateway: Option<String> = None;
 
@@ -200,6 +218,9 @@ pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Req
         ) {
             Some(k) => k,
             None => {
+                if let Some(real) = last_failure.take() {
+                    return real;
+                }
                 let retry_after = state
                     .router
                     .min_retry_after_secs(&cfg, Utc::now().timestamp());
@@ -241,23 +262,27 @@ pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Req
 
         let upstream_resp = match req_builder.send().await {
             Ok(r) => r,
-            Err(_) => {
+            Err(e) => {
                 let dec = classify_transport_error();
                 if let Some(msg) = dec.alert_message {
                     state.ledger.record_alert("warn", &key.id, &msg);
                     state.emit_event("alert", Some(key.id.clone()), msg);
                 }
-                if state.router.routing_mode() == RoutingMode::Auto
-                    && dec.retry_scope == RetryScope::DifferentGatewayOnly
-                {
-                    diff_gateway = Some(key.base_url.clone());
-                    continue;
-                }
-                return (
+                let failure = (
                     StatusCode::BAD_GATEWAY,
                     r#"{"type":"error","error":{"type":"api_error","message":"upstream connection failed (check tunnel or base URL)"}}"#,
                 )
                     .into_response();
+                // Once connected, the upstream may already be processing (and billing) the request.
+                if e.is_connect()
+                    && state.router.routing_mode() == RoutingMode::Auto
+                    && dec.retry_scope == RetryScope::DifferentGatewayOnly
+                {
+                    diff_gateway = Some(key.base_url.clone());
+                    last_failure = Some(failure);
+                    continue;
+                }
+                return failure;
             }
         };
 
@@ -294,7 +319,10 @@ pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Req
             let now = Utc::now().timestamp();
             let dec = classify_http_status(status.as_u16(), retry_after, &hint, now);
 
-            if let Some(new_health) = dec.new_health {
+            // count_tokens has its own rate limit; only a bad credential says anything about the key.
+            if let Some(new_health) = dec.new_health
+                && (!is_count_tokens || status == StatusCode::UNAUTHORIZED)
+            {
                 state.router.set_key_health(&key.id, new_health);
             }
             if let Some(msg) = dec.alert_message {
@@ -302,23 +330,26 @@ pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Req
                 state.emit_event("alert", Some(key.id.clone()), msg);
             }
 
+            let mut failure = (status, err_bytes).into_response();
+            *failure.headers_mut() = resp_headers;
+
             if state.router.routing_mode() == RoutingMode::Auto {
                 match dec.retry_scope {
                     RetryScope::AnyHealthyKey => {
                         diff_gateway = None;
+                        last_failure = Some(failure);
                         continue;
                     }
                     RetryScope::DifferentGatewayOnly => {
                         diff_gateway = Some(key.base_url.clone());
+                        last_failure = Some(failure);
                         continue;
                     }
                     RetryScope::None => {}
                 }
             }
 
-            let mut resp = (status, err_bytes).into_response();
-            *resp.headers_mut() = resp_headers;
-            return resp;
+            return failure;
         }
 
         // Success response: stream SSE zero-copy or parse non-streaming JSON
@@ -352,7 +383,19 @@ pub async fn handle_proxy_request(State(state): State<Arc<ProxyState>>, req: Req
             *resp.headers_mut() = resp_headers;
             return resp;
         } else {
-            let full_bytes = upstream_resp.bytes().await.unwrap_or_default();
+            let full_bytes = match upstream_resp.bytes().await {
+                Ok(b) => b,
+                Err(_) => {
+                    state
+                        .ledger
+                        .record_alert("warn", &key.id, "Upstream response was cut off");
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        r#"{"type":"error","error":{"type":"api_error","message":"upstream response was cut off"}}"#,
+                    )
+                        .into_response();
+                }
+            };
             if !is_count_tokens {
                 let (usage, model) = parse_non_streaming_usage(&full_bytes);
                 record_and_check_thresholds(

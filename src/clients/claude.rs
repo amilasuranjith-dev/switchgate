@@ -1,8 +1,7 @@
-use crate::security::enforce_owner_only_acl;
+use crate::security::write_private_file;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -116,11 +115,12 @@ pub fn enable_claude_switchgate(
     })?;
     let backup_path = backup_dir.join("claude-settings-original.json");
     if !backup_path.exists() && target_path.exists() {
-        fs::write(&backup_path, &original_raw).map_err(|source| ClientSwitchError::Io {
-            path: backup_path.clone(),
-            source,
+        write_private_file(&backup_path, original_raw.as_bytes()).map_err(|source| {
+            ClientSwitchError::Io {
+                path: backup_path.clone(),
+                source,
+            }
         })?;
-        let _ = enforce_owner_only_acl(&backup_path);
     }
 
     let mut root: Value =
@@ -130,7 +130,8 @@ pub fn enable_claude_switchgate(
     })?;
 
     let restore_path = data_dir.join("claude-restore-state.json");
-    if !restore_path.exists() {
+    // Snapshot whenever the file holds the user's own values, never when it already holds ours.
+    if !is_switchgate_env(obj.get("env").and_then(Value::as_object)) {
         let env_obj = obj.get("env").and_then(Value::as_object);
         let state = ClaudeRestoreState {
             env_existed: env_obj.is_some(),
@@ -149,11 +150,12 @@ pub fn enable_claude_switchgate(
         };
         let state_json = serde_json::to_string_pretty(&state)
             .map_err(|e| ClientSwitchError::Json(e.to_string()))?;
-        fs::write(&restore_path, state_json).map_err(|source| ClientSwitchError::Io {
-            path: restore_path.clone(),
-            source,
+        write_private_file(&restore_path, state_json.as_bytes()).map_err(|source| {
+            ClientSwitchError::Io {
+                path: restore_path.clone(),
+                source,
+            }
         })?;
-        let _ = enforce_owner_only_acl(&restore_path);
     }
 
     let env_entry = obj
@@ -212,6 +214,11 @@ pub fn revert_claude_switchgate(
     })?;
 
     let restore_path = data_dir.join("claude-restore-state.json");
+    if !is_switchgate_env(obj.get("env").and_then(Value::as_object)) {
+        // Already reverted, or the user changed it by hand: nothing here is ours to remove.
+        let _ = fs::remove_file(&restore_path);
+        return Ok(());
+    }
     let saved: Option<ClaudeRestoreState> = fs::read_to_string(&restore_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
@@ -226,7 +233,17 @@ pub fn revert_claude_switchgate(
             None => {
                 env_map.remove("ANTHROPIC_BASE_URL");
                 env_map.remove("ANTHROPIC_AUTH_TOKEN");
-                env_map.remove("NO_PROXY");
+                // No snapshot: drop only the loopback entries that enable() adds.
+                let rest = env_map
+                    .get("NO_PROXY")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !["", "127.0.0.1", "localhost", "::1"].contains(p))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                restore_key(env_map, "NO_PROXY", &Some(rest).filter(|r| !r.is_empty()));
             }
         }
         let remove_env = env_map.is_empty() && saved.as_ref().is_none_or(|s| !s.env_existed);
@@ -243,6 +260,13 @@ pub fn revert_claude_switchgate(
     Ok(())
 }
 
+/// True when the settings currently hold the values written by `enable_claude_switchgate`.
+fn is_switchgate_env(env: Option<&Map<String, Value>>) -> bool {
+    let get = |k: &str| env.and_then(|e| e.get(k)).and_then(Value::as_str);
+    get("ANTHROPIC_BASE_URL").is_some_and(|u| u.starts_with("http://127.0.0.1:"))
+        && get("ANTHROPIC_AUTH_TOKEN").is_some_and(|t| t.starts_with("sg_local_"))
+}
+
 fn restore_key(map: &mut Map<String, Value>, key: &str, prev: &Option<String>) {
     match prev {
         Some(v) => {
@@ -254,7 +278,7 @@ fn restore_key(map: &mut Map<String, Value>, key: &str, prev: &Option<String>) {
     }
 }
 
-fn resolve_symlink(path: &Path) -> PathBuf {
+pub(crate) fn resolve_symlink(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -265,23 +289,15 @@ pub(crate) fn atomic_write_verified(
     new_content: &str,
 ) -> Result<(), ClientSwitchError> {
     let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_path = parent.join(".switchgate.tmp");
+    let tmp_path = parent.join(format!(".switchgate.{}.tmp", std::process::id()));
 
-    {
-        let mut f = fs::File::create(&tmp_path).map_err(|source| ClientSwitchError::Io {
+    // Holds the local token (and other providers' keys), so it stays owner-only after the rename.
+    write_private_file(&tmp_path, new_content.as_bytes()).map_err(|source| {
+        ClientSwitchError::Io {
             path: tmp_path.clone(),
             source,
-        })?;
-        f.write_all(new_content.as_bytes())
-            .map_err(|source| ClientSwitchError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        f.sync_all().map_err(|source| ClientSwitchError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    }
+        }
+    })?;
 
     // Re-read and compare immediately before replacing to avoid clobbering concurrent writes
     if target_path.exists() {

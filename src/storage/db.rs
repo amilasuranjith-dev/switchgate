@@ -270,6 +270,9 @@ fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
         );
         CREATE INDEX IF NOT EXISTS idx_usage_period_key
             ON usage_events (period_key, key_id);
+        CREATE INDEX IF NOT EXISTS idx_usage_totals
+            ON usage_events (period_key, key_id, input_tokens, output_tokens,
+                             cache_write_tokens, cache_read_tokens);
 
         CREATE TABLE IF NOT EXISTS alert_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -22,7 +22,7 @@ use switchgate::clients::opencode::{
     is_opencode_enabled,
 };
 use switchgate::config::{
-    ConfigStore, default_data_dir, default_env_path, load_config_from_path,
+    ConfigStore, default_data_dir, default_env_path, ensure_env_file, load_config_from_path,
     load_or_create_local_token,
 };
 use switchgate::proxy::handler::{ProxyState, handle_hello_probe, handle_proxy_request};
@@ -185,10 +185,15 @@ async fn run_serve(
         )
         .init();
 
+    ensure_env_file(&env_path).map_err(|e| e.to_string())?;
+    if let Err(e) = enforce_owner_only_acl(&env_path) {
+        tracing::warn!("could not restrict permissions on .env: {e}");
+    }
     let cfg = load_config_from_path(&env_path, &data_dir, false).map_err(|e| e.to_string())?;
     let port = cfg.port;
     let local_token = load_or_create_local_token(&data_dir).map_err(|e| e.to_string())?;
     let ledger = Ledger::open(&data_dir.join("usage.db")).map_err(|e| e.to_string())?;
+    let shutdown_ledger = ledger.clone();
     let router = Arc::new(KeyRouter::new(&cfg));
     let config_store = Arc::new(ConfigStore::new(cfg, false));
     let proxy_state = Arc::new(
@@ -249,9 +254,15 @@ async fn run_serve(
     }
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             tracing::info!("SwitchGate shutting down cleanly...");
+            // An open dashboard holds /api/events forever, so cap the drain.
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                shutdown_ledger.flush();
+                std::process::exit(0);
+            });
         })
         .await
         .map_err(|e| e.to_string())

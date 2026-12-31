@@ -74,6 +74,7 @@ pub fn filter_response_headers(upstream: &HeaderMap) -> HeaderMap {
             || *name == CONTENT_LENGTH
             || *name == UPGRADE
             || lower == "keep-alive"
+            || lower.starts_with("access-control-")
         {
             continue;
         }

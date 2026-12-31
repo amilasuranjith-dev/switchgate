@@ -135,11 +135,21 @@ pub fn classify_transport_error() -> FailureDecision {
 }
 
 fn is_spend_limit_error(body_hint: &str) -> bool {
-    let lower = body_hint.to_ascii_lowercase();
-    lower.contains("credit balance")
-        || lower.contains("spend limit")
-        || lower.contains("insufficient_quota")
-        || lower.contains("billing")
+    // Validation errors echo user-controlled text (tool names, ids), so never match loose words.
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(body_hint) else {
+        return false;
+    };
+    let field = |name: &str| {
+        body["error"][name]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    matches!(
+        field("type").as_str(),
+        "billing_error" | "insufficient_quota"
+    ) || field("code") == "insufficient_quota"
+        || field("message").starts_with("your credit balance is too low")
 }
 
 /// Sticky, CAS-protected router holding decoupled key health and active routing mode.
@@ -181,6 +191,10 @@ impl KeyRouter {
 
     pub fn clear_key_health(&self, key_id: &str) {
         self.health.write().expect("health lock").remove(key_id);
+    }
+
+    pub fn clear_all_health(&self) {
+        self.health.write().expect("health lock").clear();
     }
 
     pub fn set_key_health(&self, key_id: &str, state: KeyHealth) {

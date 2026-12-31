@@ -416,6 +416,17 @@ pub async fn api_set_mode(
     if !state.verify_session(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let saved = state
+        .proxy
+        .config_store
+        .update(|cfg| cfg.routing_mode = body.mode);
+    if let Err(e) = saved {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
     state.proxy.router.set_routing_mode(body.mode);
     state.proxy.emit_event(
         "mode_changed",
@@ -430,8 +441,10 @@ pub async fn api_reload(State(state): State<Arc<AdminState>>, headers: HeaderMap
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.proxy.config_store.reload() {
-        Ok(_) => {
-            let _ = state.proxy.rebuild_client();
+        Ok(cfg) => {
+            let _ = state.proxy.rebuild_client(); // already validated by reload()
+            state.proxy.router.set_routing_mode(cfg.routing_mode);
+            state.proxy.router.clear_all_health();
             state
                 .proxy
                 .emit_event("reloaded", None, "Reloaded external .env configuration");
@@ -576,7 +589,7 @@ pub async fn api_upsert_key(
             .into_response();
     }
 
-    let mut cfg = (*state.proxy.config_store.current()).clone();
+    let cfg = state.proxy.config_store.current();
     let clean_url = match validate_upstream_base_url(&body.base_url, cfg.allow_private_ips, false) {
         Ok(u) => u,
         Err(e) => {
@@ -587,6 +600,19 @@ pub async fn api_upsert_key(
                 .into_response();
         }
     };
+
+    // Never send a stored key to a new host unless the caller proves they know the key.
+    let host_of = |u: &str| Url::parse(u).ok().map(|u| u.origin().ascii_serialization());
+    let host_changed = cfg
+        .find_key(id)
+        .is_some_and(|k| !k.base_url.is_empty() && host_of(&k.base_url) != host_of(&clean_url));
+    if host_changed && body.api_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "Re-enter the API key when changing the upstream host" })),
+        )
+            .into_response();
+    }
 
     let existing_secret = cfg
         .find_key(id)
@@ -626,13 +652,14 @@ pub async fn api_upsert_key(
         auto_switch_pct: body.auto_switch_pct.clamp(1, 100),
     };
 
-    if let Some(slot) = cfg.keys.iter_mut().find(|k| k.id == id) {
-        *slot = profile;
-    } else {
-        cfg.keys.push(profile);
-    }
-
-    match state.proxy.config_store.save_and_swap(cfg) {
+    let saved = state.proxy.config_store.update(|cfg| {
+        if let Some(slot) = cfg.keys.iter_mut().find(|k| k.id == id) {
+            *slot = profile;
+        } else {
+            cfg.keys.push(profile);
+        }
+    });
+    match saved {
         Ok(_) => {
             state.proxy.router.clear_key_health(id);
             state.proxy.emit_event(
@@ -658,13 +685,14 @@ pub async fn api_delete_key(
     if !state.verify_session(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let mut cfg = (*state.proxy.config_store.current()).clone();
-    let before = cfg.keys.len();
-    cfg.keys.retain(|k| k.id != id);
-    if cfg.keys.len() == before {
+    if state.proxy.config_store.current().find_key(&id).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match state.proxy.config_store.save_and_swap(cfg) {
+    match state
+        .proxy
+        .config_store
+        .update(|cfg| cfg.keys.retain(|k| k.id != id))
+    {
         Ok(_) => {
             state.proxy.emit_event(
                 "key_deleted",

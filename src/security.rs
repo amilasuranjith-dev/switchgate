@@ -151,7 +151,12 @@ pub fn normalize_upstream_url(
             "inbound path must start with '/'".into(),
         ));
     }
-    if inbound_path_and_query.contains("..") {
+    // `Url` treats `%2e` as `.` and `\` as `/`, so check decoded path segments (never the query).
+    let path_only = inbound_path_and_query.split('?').next().unwrap_or("");
+    if path_only.split(['/', '\\']).any(|seg| {
+        let seg = seg.to_ascii_lowercase().replace("%2e", ".");
+        seg == "." || seg == ".."
+    }) {
         return Err(SecurityError::InvalidPath(
             "path traversal sequence is not allowed".into(),
         ));
@@ -221,6 +226,28 @@ pub fn install_redacted_panic_hook() {
             eprintln!("switchgate panic (payload redacted for security)");
         }
     }));
+}
+
+/// Create or replace a sensitive file that is owner-only from its first byte, and fsync it.
+pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // Never write through a pre-planted file or symlink at this path.
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    // Restrict the still-empty file before any secret is written to it.
+    enforce_owner_only_acl(path).map_err(std::io::Error::other)?;
+    f.write_all(content)?;
+    f.sync_all()
 }
 
 /// Enforce owner-only file permissions on sensitive files (.env, local.token, backups).

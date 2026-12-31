@@ -1,5 +1,7 @@
+use crate::proxy::transport::build_upstream_client;
 use crate::security::{
     SecurityError, enforce_owner_only_acl, generate_token, mask_secret, validate_upstream_base_url,
+    write_private_file,
 };
 use arc_swap::ArcSwap;
 use secrecy::{ExposeSecret, SecretString};
@@ -169,6 +171,17 @@ pub fn load_config_from_path(
         .get("SWITCHGATE_UPSTREAM_PROXY")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    // reqwest accepts unknown schemes and then silently connects directly, bypassing the tunnel.
+    if let Some(p) = &upstream_proxy
+        && !["http://", "https://", "socks5://", "socks5h://"]
+            .iter()
+            .any(|s| p.to_ascii_lowercase().starts_with(s))
+    {
+        return Err(ConfigError::Invalid(
+            "SWITCHGATE_UPSTREAM_PROXY must start with http://, https://, socks5:// or socks5h://"
+                .into(),
+        ));
+    }
 
     let max_body_mb: usize = map
         .get("SWITCHGATE_MAX_BODY_MB")
@@ -360,6 +373,21 @@ pub fn load_config_from_path(
     })
 }
 
+/// Create an empty, owner-only `.env` on first launch so the dashboard can open and add keys.
+pub fn ensure_env_file(env_path: &Path) -> Result<(), ConfigError> {
+    if env_path.exists() {
+        return Ok(());
+    }
+    let io = |source| ConfigError::Io {
+        path: env_path.to_path_buf(),
+        source,
+    };
+    if let Some(parent) = env_path.parent() {
+        fs::create_dir_all(parent).map_err(io)?;
+    }
+    write_private_file(env_path, b"SWITCHGATE_PORT=8787\nSWITCHGATE_KEYS=\n").map_err(io)
+}
+
 /// Load or create the persistent local proxy token (`sg_local_...`) with owner-only ACL.
 pub fn load_or_create_local_token(data_dir: &Path) -> Result<SecretString, ConfigError> {
     fs::create_dir_all(data_dir).map_err(|source| ConfigError::Io {
@@ -378,11 +406,12 @@ pub fn load_or_create_local_token(data_dir: &Path) -> Result<SecretString, Confi
         }
     }
     let token = generate_token("sg_local_");
-    fs::write(&token_path, format!("{token}\n")).map_err(|source| ConfigError::Io {
-        path: token_path.clone(),
-        source,
+    write_private_file(&token_path, format!("{token}\n").as_bytes()).map_err(|source| {
+        ConfigError::Io {
+            path: token_path.clone(),
+            source,
+        }
     })?;
-    let _ = enforce_owner_only_acl(&token_path);
     Ok(SecretString::from(token))
 }
 
@@ -390,6 +419,7 @@ pub fn load_or_create_local_token(data_dir: &Path) -> Result<SecretString, Confi
 pub struct ConfigStore {
     inner: ArcSwap<AppConfig>,
     allow_insecure_http_for_test: bool,
+    write_lock: std::sync::Mutex<()>,
 }
 
 impl ConfigStore {
@@ -397,6 +427,7 @@ impl ConfigStore {
         Self {
             inner: ArcSwap::from_pointee(initial),
             allow_insecure_http_for_test,
+            write_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -406,20 +437,38 @@ impl ConfigStore {
 
     /// Validate the full `.env` file before swapping; keeps old config intact on any error.
     pub fn reload(&self) -> Result<Arc<AppConfig>, ConfigError> {
+        let _guard = self.write_lock.lock().expect("config write lock");
+        let arc_next = Arc::new(self.load_validated()?);
+        self.inner.store(arc_next.clone());
+        Ok(arc_next)
+    }
+
+    fn load_validated(&self) -> Result<AppConfig, ConfigError> {
         let old = self.current();
         let next = load_config_from_path(
             &old.env_path,
             &old.data_dir,
             self.allow_insecure_http_for_test,
         )?;
-        let arc_next = Arc::new(next);
-        self.inner.store(arc_next.clone());
-        Ok(arc_next)
+        if next.port != old.port {
+            return Err(ConfigError::Invalid(format!(
+                "SWITCHGATE_PORT changed from {} to {}; restart SwitchGate to apply it",
+                old.port, next.port
+            )));
+        }
+        build_upstream_client(next.upstream_proxy.as_deref())
+            .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        Ok(next)
     }
 
     /// Atomically persist an updated `AppConfig` to the external `.env` file (owner-only ACL)
     /// and swap it into memory.
-    pub fn save_and_swap(&self, next: AppConfig) -> Result<Arc<AppConfig>, ConfigError> {
+    /// Starts from the file on disk, so edits made there since the last reload are not lost,
+    /// and holds one lock so concurrent saves cannot drop each other.
+    pub fn update(&self, edit: impl FnOnce(&mut AppConfig)) -> Result<Arc<AppConfig>, ConfigError> {
+        let _guard = self.write_lock.lock().expect("config write lock");
+        let mut next = self.load_validated()?;
+        edit(&mut next);
         write_config_to_env(&next)?;
         let arc_next = Arc::new(next);
         self.inner.store(arc_next.clone());
@@ -480,7 +529,7 @@ pub fn write_config_to_env(cfg: &AppConfig) -> Result<(), ConfigError> {
             AuthHeaderMode::XApiKey => "x-api-key",
             AuthHeaderMode::Bearer => "bearer",
         };
-        out.push_str(&format!("\n# {}\n", k.label));
+        out.push_str(&format!("\n# {}\n", sanitize_env_val(&k.label)));
         out.push_str(&format!("{p}LABEL={}\n", sanitize_env_val(&k.label)));
         out.push_str(&format!("{p}BASE_URL={}\n", sanitize_env_val(&k.base_url)));
         out.push_str(&format!(
@@ -494,11 +543,10 @@ pub fn write_config_to_env(cfg: &AppConfig) -> Result<(), ConfigError> {
     }
 
     let tmp_path = cfg.env_path.with_extension("env.tmp");
-    fs::write(&tmp_path, &out).map_err(|source| ConfigError::Io {
+    write_private_file(&tmp_path, out.as_bytes()).map_err(|source| ConfigError::Io {
         path: tmp_path.clone(),
         source,
     })?;
-    let _ = enforce_owner_only_acl(&tmp_path);
 
     if fs::rename(&tmp_path, &cfg.env_path).is_err() {
         fs::copy(&tmp_path, &cfg.env_path).map_err(|source| ConfigError::Io {
